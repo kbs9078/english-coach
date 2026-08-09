@@ -1,0 +1,11 @@
+{
+  "name": "비즈니스 영어 코치",
+  "short_name": "영어코치",
+  "description": "Langua식 비즈니스 영어 회화 코치 — 교정·표현 개선·발음 재생",
+  "start_url": ".",
+  "scope": ".",
+  "display": "standalone",
+  "background_color": "#0f1115",
+  "theme_color": "#0f1115",
+  "lang": "ko"
+}
