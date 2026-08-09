@@ -64,6 +64,7 @@
 <header>
   <h1>🎧 비즈니스 영어 코치</h1>
   <input id="key" type="password" placeholder="Anthropic API Key (sk-ant-...)" />
+  <input id="oakey" type="password" placeholder="OpenAI Key (음성인식·선택)" />
   <select id="model" title="모델">
     <option value="claude-haiku-4-5">Haiku 4.5 (빠름·회화)</option>
     <option value="claude-sonnet-4-6">Sonnet 4.6 (품질)</option>
@@ -81,7 +82,8 @@
   <div class="hint" id="welcome">
     <b>Langua식 비즈니스 영어 회화 코치</b><br><br>
     ① 우측 상단에 <b>Anthropic API Key</b>를 넣으세요(브라우저에만 저장, 서버 전송 안 함).<br>
-    ② 🎤 버튼을 누르고 영어로 말하거나, 아래에 타이핑하세요.<br>
+    &nbsp;&nbsp;&nbsp;+ <b>OpenAI Key</b>(선택)를 넣으면 🎤 받아쓰기가 <b>Whisper</b>로 바뀌어 한국식 억양·전문용어 인식이 정확해집니다(iOS 포함).<br>
+    ② 🎤 버튼을 누르고 영어로 말하거나, 아래에 타이핑하세요. <b>Whisper 모드는 🎤로 시작 → ⏹로 멈추면</b> 전사됩니다.<br>
     ③ 매 턴 <span class="t-ok">교정</span> · <span class="t-star">더 나은 표현</span> · <span class="t-biz">비즈니스 격식</span> · <span class="t-col">콜로케이션</span>을 받고,<br>
     &nbsp;&nbsp;&nbsp;<b>[▶ 내 녹음]</b>으로 내 발음을, <b>[▶ 모델 발음]</b>으로 올바른 발음을 들을 수 있어요.<br><br>
     <span style="color:var(--warn)">Chrome/Edge(안드로이드)·Safari(iOS) 권장. 마이크 권한 허용. iOS는 화면 한 번 탭 후 소리가 납니다.</span>
@@ -101,10 +103,13 @@ const chat = $('#chat');
 let messages = [];            // Claude 대화 히스토리 [{role, content}]
 let recognizing = false, recog = null;
 let mediaRec = null, chunks = [], lastRecURL = null, mediaStream = null;
+let lastRecBlob = null, whisperRecording = false;
 
 /* ===== API 키/모델 저장 ===== */
 $('#key').value = localStorage.getItem('anthropic_api_key') || '';
 $('#key').addEventListener('change', e => localStorage.setItem('anthropic_api_key', e.target.value.trim()));
+$('#oakey').value = localStorage.getItem('openai_api_key') || '';
+$('#oakey').addEventListener('change', e => localStorage.setItem('openai_api_key', e.target.value.trim()));
 $('#model').value = localStorage.getItem('coach_model') || 'claude-haiku-4-5';
 $('#model').addEventListener('change', e => localStorage.setItem('coach_model', e.target.value));
 
@@ -166,8 +171,31 @@ function startRecog(onFinal, onInterim){
       if(e.results[i].isFinal) finalTxt+=t; else interim+=t; }
     onInterim(finalTxt+interim);
   };
-  recog.onerror = ()=>{}; recog.onend = ()=>{ recognizing=false; setMic(false); onFinal(finalTxt.trim()); };
+  recog.onerror = e=>{ sttError(e.error); };
+  recog.onend = ()=>{ recognizing=false; setMic(false); onFinal(finalTxt.trim()); };
   recog.start(); recognizing=true; return true;
+}
+
+/* ===== 음성 인식(Whisper) — OpenAI 키가 있으면 녹음 blob을 서버 전사 =====
+   Web Speech API 대비 한국식 억양·AWS 도메인 어휘 정확도가 크게 높다. */
+async function transcribeWhisper(blob, oaKey){
+  const mime = (blob.type||'audio/webm').toLowerCase();
+  const ext = mime.includes('mp4')||mime.includes('m4a') ? 'mp4'
+            : mime.includes('mpeg') ? 'mp3'
+            : mime.includes('wav')  ? 'wav'
+            : mime.includes('ogg')  ? 'ogg' : 'webm';
+  const fd = new FormData();
+  fd.append('file', blob, 'audio.'+ext);
+  fd.append('model', 'gpt-4o-transcribe');
+  fd.append('language', 'en');
+  // 도메인 힌트: 고유명사·기술 용어 인식률을 끌어올린다.
+  fd.append('prompt', 'Business English conversation about AWS cloud architecture, governance, and executive reporting. Terms may include IAM, Route 53, VPC, landing zone, Terraform, well-architected, SLA, stakeholder.');
+  const res = await fetch('https://api.openai.com/v1/audio/transcriptions', {
+    method:'POST', headers:{ 'Authorization':'Bearer '+oaKey }, body: fd
+  });
+  if(!res.ok){ const e=await res.text(); throw new Error('Whisper '+res.status+': '+e.slice(0,200)); }
+  const j = await res.json();
+  return (j.text||'').trim();
 }
 
 /* ===== 마이크 녹음(내 발음 재생용) ===== */
@@ -177,13 +205,14 @@ async function startRec(){
     chunks=[]; mediaRec = new MediaRecorder(mediaStream);
     mediaRec.ondataavailable = e=>{ if(e.data.size) chunks.push(e.data); };
     mediaRec.start();
-  }catch(err){ /* 녹음 불가 시 STT만 */ }
+  }catch(err){ micError(err); }
 }
 function stopRec(){
   return new Promise(res=>{
     if(!mediaRec || mediaRec.state==='inactive'){ res(null); return; }
     mediaRec.onstop = ()=>{ const blob=new Blob(chunks,{type: mediaRec.mimeType||'audio/webm'});
       if(mediaStream) mediaStream.getTracks().forEach(t=>t.stop());
+      lastRecBlob = blob;
       res(URL.createObjectURL(blob)); };
     mediaRec.stop();
   });
@@ -192,6 +221,31 @@ function stopRec(){
 /* ===== 마이크 버튼 ===== */
 function setMic(on){ const b=$('#mic'); b.classList.toggle('rec',on); b.textContent = on?'⏹':'🎤'; }
 $('#mic').addEventListener('click', async ()=>{
+  const oaKey = $('#oakey').value.trim();
+
+  /* ── Whisper 모드: OpenAI 키가 있으면 녹음 → 서버 전사 (정확도↑, iOS도 안정) ── */
+  if(oaKey){
+    if(whisperRecording){                 // ⏹ 정지 → 전사
+      whisperRecording=false; setMic(false);
+      const url = await stopRec();
+      const blob = lastRecBlob;
+      if(!blob){ addErr('🎤 녹음이 비어 있어요. 다시 시도해 주세요.'); return; }
+      const loading = el(`<div class="turn"><div class="hint">…받아쓰는 중 (Whisper)</div></div>`); chat.appendChild(loading); scroll();
+      try{
+        const txt = await transcribeWhisper(blob, oaKey);
+        loading.remove();
+        if(txt){ $('#text').value=''; sendTurn(txt, url); }
+        else addErr('🎤 말소리가 잡히지 않았어요 → 조금 크게 다시 말해보세요.');
+      }catch(err){ loading.remove(); addErr('🎤 음성인식(Whisper): '+err.message); }
+    } else {                              // 🎤 시작 → 녹음
+      setMic(true); whisperRecording=true;
+      await startRec();
+      if(!mediaRec){ whisperRecording=false; setMic(false); }  // 마이크 실패 시 롤백
+    }
+    return;
+  }
+
+  /* ── 폴백: OpenAI 키가 없으면 브라우저 내장 Web Speech API (기존 동작) ── */
   if(recognizing){ recog && recog.stop(); return; }
   setMic(true);
   await startRec();
@@ -200,7 +254,7 @@ $('#mic').addEventListener('click', async ()=>{
       if(finalTxt){ $('#text').value=''; sendTurn(finalTxt, url); } },
     interim=>{ $('#text').value = interim; }
   );
-  if(!ok){ setMic(false); await stopRec(); alert('이 브라우저는 음성 인식을 지원하지 않아요. 타이핑으로 이용하세요(Chrome/Edge/Safari).'); }
+  if(!ok){ setMic(false); await stopRec(); alert('이 브라우저는 음성 인식을 지원하지 않아요. 타이핑으로 이용하거나, 우상단에 OpenAI 키를 넣어 Whisper 받아쓰기를 쓰세요.'); }
 });
 
 /* ===== 전송 ===== */
@@ -267,6 +321,25 @@ function addRaw(text){ // JSON 파싱 실패 시 원문 표시
   if($('#autospeak').checked) speak(text);
 }
 function addErr(msg){ chat.appendChild(el(`<div class="turn"><div class="err">⚠️ ${escapeHtml(msg)}</div></div>`)); scroll(); }
+
+/* 마이크·음성인식 오류 안내 */
+const isIOS=/iP(hone|ad|od)/.test(navigator.userAgent)||(navigator.platform==='MacIntel'&&navigator.maxTouchPoints>1);
+function sttError(code){
+  const map={
+    'not-allowed':'마이크 권한이 차단됐어요 → 주소창 자물쇠/aA → 사이트 설정 → 마이크 "허용" 후 새로고침.',
+    'service-not-allowed':'OS가 브라우저 마이크를 막았어요 → 폰 설정에서 이 브라우저의 마이크 권한을 켜세요.',
+    'audio-capture':'마이크를 못 찾았어요 → 블루투스 헤드셋을 끄고 내장 마이크로 시도.',
+    'no-speech':'소리가 안 잡혔어요 → 조금 크게 다시.',
+    'network':'음성인식 네트워크 오류 → 잠시 후 재시도.'};
+  addErr('🎤 음성인식: '+(map[code]||code||'실패')+(isIOS?' · iPhone은 웹 음성인식이 불안정 → 키보드 🎤(받아쓰기) 사용 권장.':''));
+}
+function micError(err){
+  const n=err&&err.name;
+  if(n==='NotAllowedError'||n==='SecurityError') addErr('🎤 마이크 권한 필요 → 주소창 자물쇠/aA → 마이크 "허용" 후 새로고침.');
+  else if(n==='NotFoundError') addErr('🎤 마이크 장치를 못 찾음 → 블루투스 헤드셋 끄고 내장 마이크로 시도.');
+  else if(n) addErr('🎤 마이크 오류: '+n);
+}
+if(isIOS){ chat.appendChild(el(`<div class="turn"><div class="hint" style="color:var(--warn)">📱 iPhone 팁: <b>OpenAI 키를 넣으면</b> 🎤 버튼이 Whisper 받아쓰기가 되어 정확합니다(🎤 시작 → ⏹ 정지). 키가 없으면 웹 음성인식이 불안정하니 <b>텍스트칸 탭 → 키보드 🎤(받아쓰기)</b>를 쓰세요. ▶ 발음 듣기는 항상 정상 작동합니다.</div></div>`)); }
 
 /* ===== 로그 복사 (볼트 붙여넣기용 마크다운 블록) ===== */
 function copyLog(){
