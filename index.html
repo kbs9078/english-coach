@@ -125,13 +125,15 @@ const SYSTEM = `너는 나의 1:1 비즈니스 영어 회화 파트너이자 코
  "better": ["더 자연스럽거나 네이티브가 쓰는 대안 1~2개(문장)"],
  "business": "임원 보고/미팅용 격식 버전 1문장. 해당 없으면 빈 문자열.",
  "collocation": "핵심 비즈니스 연어/청크 1개 + 짧은 예문. 없으면 빈 문자열.",
- "reason": "더 나은 표현이 왜 나은지 한국어 한 줄."
+ "reason": "더 나은 표현이 왜 나은지 한국어 한 줄.",
+ "tag": "corrected가 실수 수정이면 유형 하나만: 관사/전치사/시제/어순/어휘/자연스러움/기타. corrected가 'clean!'이면 빈 문자열."
 }
 원칙: 흐름을 끊지 말고, 의미 전달을 막는 오류를 우선한다. Konglish·전치사·관사·시제·어순을 특히 본다.
 난이도는 B2~C1 기본, 내가 유창하면 관용표현을 올리고 버벅이면 문장을 짧게 낮춘다.`;
 
 /* ===== 세션 누적(로그 복사용) ===== */
-const session = [];  // [{you, corrected, better[], business, collocation, reason}]
+const session = [];  // [{you, corrected, better[], business, collocation, reason, tag}]
+let lastSummary = null;  // {recurring, nextMission} — ⏱ 요약 버튼 결과(로그 복사에 반영)
 
 /* ===== 음성 목록(TTS) ===== */
 let voices = [];
@@ -260,7 +262,7 @@ $('#mic').addEventListener('click', async ()=>{
 /* ===== 전송 ===== */
 $('#send').addEventListener('click', ()=>{ const t=$('#text').value.trim(); if(t){ $('#text').value=''; sendTurn(t,null);} });
 $('#text').addEventListener('keydown', e=>{ if(e.key==='Enter'){ e.preventDefault(); $('#send').click(); }});
-$('#reset').addEventListener('click', ()=>{ messages=[]; session.length=0; chat.innerHTML=''; addSystemLine('새 대화를 시작했어요. 🎤 또는 타이핑으로 시작하세요.'); });
+$('#reset').addEventListener('click', ()=>{ messages=[]; session.length=0; lastSummary=null; chat.innerHTML=''; addSystemLine('새 대화를 시작했어요. 🎤 또는 타이핑으로 시작하세요.'); });
 $('#summary').addEventListener('click', ()=> sendTurn('__SUMMARY__', null));
 $('#log').addEventListener('click', copyLog);
 
@@ -294,11 +296,14 @@ function addCoachTurn(data){
   const better = Array.isArray(data.better)? data.better.filter(Boolean):[];
   const rows = [];
   if(data.corrected){ const clean=/^clean!?$/i.test(data.corrected.trim());
-    rows.push(`<div class="row"><div class="tag t-ok">✅ 교정</div><div class="val">${clean?'<span style="color:var(--good)">clean! 👍</span>':enSpan(data.corrected)}</div></div>`); }
+    const tagBadge = (!clean && data.tag) ? ` <span style="opacity:.6">#${escapeHtml(data.tag)}</span>` : '';
+    rows.push(`<div class="row"><div class="tag t-ok">✅ 교정</div><div class="val">${clean?'<span style="color:var(--good)">clean! 👍</span>':enSpan(data.corrected)+tagBadge}</div></div>`); }
   if(better.length) rows.push(`<div class="row"><div class="tag t-star">⭐ 더 낫게</div><div class="val">${better.map(enSpan).join('<br>')}</div></div>`);
   if(data.business) rows.push(`<div class="row"><div class="tag t-biz">💼 격식</div><div class="val">${enSpan(data.business)}</div></div>`);
   if(data.collocation) rows.push(`<div class="row"><div class="tag t-col">🔑 콜로케이션</div><div class="val">${escapeHtml(data.collocation)}</div></div>`);
   if(data.reason) rows.push(`<div class="row"><div class="tag t-why">💡 이유</div><div class="val" style="color:var(--muted)">${escapeHtml(data.reason)}</div></div>`);
+  if(data.recurring) rows.push(`<div class="row"><div class="tag t-why">🔁 반복 실수</div><div class="val">${escapeHtml(data.recurring)}</div></div>`);
+  if(data.nextMission) rows.push(`<div class="row"><div class="tag t-star">🎯 다음 미션</div><div class="val">${escapeHtml(data.nextMission)}</div></div>`);
 
   const t = el(`<div class="turn"><div class="bubble">
     <div class="role">🤖 Coach</div>
@@ -344,18 +349,23 @@ if(isIOS){ chat.appendChild(el(`<div class="turn"><div class="hint" style="color
 /* ===== 로그 복사 (볼트 붙여넣기용 마크다운 블록) ===== */
 function copyLog(){
   if(!session.length){ alert('아직 세션 기록이 없어요. 몇 문장 대화한 뒤 다시 눌러주세요.'); return; }
+  if(!lastSummary){ const proceed = confirm('⏱ 요약을 아직 안 눌렀어요. 반복 실수·다음 미션 없이 로그를 복사할까요?\n(취소 후 ⏱ 요약 버튼을 먼저 누르면 더 알찬 로그가 됩니다)'); if(!proceed) return; }
+  const scenario = (prompt('오늘 시나리오 한 줄 (예: 벤더 미팅 — SLA 협상). 비워두면 "코치 세션"으로 저장돼요.', '') || '').trim();
+  const title = scenario || '코치 세션';
   const d = new Date(); const ymd = `${d.getFullYear()}-${String(d.getMonth()+1).padStart(2,'0')}-${String(d.getDate()).padStart(2,'0')}`;
   const corr = session.filter(s=>s.corrected && !/^clean/i.test(s.corrected))
-                      .map(s=>`- ❌ ${s.you} → ✅ ${s.corrected}${s.reason?` · ${s.reason}`:''}`);
+                      .map(s=>`- ❌ ${s.you} → ✅ ${s.corrected}${s.reason?` · ${s.reason}`:''}${s.tag?` · #${s.tag}`:''}`);
   const upg  = session.flatMap(s=>[...(s.better||[]), s.business].filter(Boolean)).map(x=>`- ${x}`);
   const cols = session.map(s=>s.collocation).filter(Boolean).map(x=>`- ${x}`);
+  const mistakes = (lastSummary && lastSummary.recurring) ? [`- ${lastSummary.recurring}`] : ['- (⏱ 요약 미실행)'];
+  const mission  = (lastSummary && lastSummary.nextMission) ? [`- ${lastSummary.nextMission}`] : ['- (⏱ 요약 미실행)'];
   const md = [
-    `### [${ymd}] 코치 세션`,
+    `### [${ymd}] ${title}`,
     `**교정 Top**`, ...(corr.length?corr:['- (없음)']),
     `**⭐ 오늘의 업그레이드 표현**`, ...(upg.length?upg.slice(0,5):['- (없음)']),
     `**🔑 새 콜로케이션**`, ...(cols.length?cols:['- (없음)']),
-    `**🔁 반복·주의 실수**`, `- (주간 정리 시 카운트)`,
-    `**🎯 다음 세션 미션**`, `- (요약 버튼으로 코치가 제안)`
+    `**🔁 반복·주의 실수**`, ...mistakes,
+    `**🎯 다음 세션 미션**`, ...mission
   ].join('\n');
   navigator.clipboard.writeText(md).then(
     ()=> addSystemLine('📋 로그 블록을 클립보드에 복사했어요. Obsidian 「영어 학습 로그 (개선 추적)」의 "## 세션 로그" 아래에 붙여넣으세요.'),
@@ -371,7 +381,7 @@ async function sendTurn(userText, recURL){
   if(!isSummary) addMyTurn(userText, recURL);
 
   const userContent = isSummary
-    ? '이제 세션을 마친다. 지금까지 내 발화들을 바탕으로 아래 JSON으로만 요약해줘: {"reply":"오늘 세션 총평 1~2문장(영어)","corrected":"","better":[],"business":"","collocation":"오늘 배운 콜로케이션 3~5개를 한 줄로","reason":"교정 Top3 + 반복 실수 패턴 + 다음 세션 미션1개를 한국어로 정리"}'
+    ? '이제 세션을 마친다. 지금까지 내 발화들을 바탕으로 아래 JSON으로만 요약해줘: {"reply":"오늘 세션 총평 1~2문장(영어)","corrected":"","better":[],"business":"","collocation":"오늘 배운 콜로케이션 3~5개를 한 줄로","reason":"","recurring":"오늘 반복된 실수 패턴을 한국어 1~2줄로. 없으면 빈 문자열.","nextMission":"다음 세션 구체적 미션 1개를 한국어로."}'
     : userText;
   messages.push({role:'user', content:userContent});
 
@@ -398,7 +408,11 @@ async function sendTurn(userText, recURL){
     const text = (json.content||[]).filter(b=>b.type==='text').map(b=>b.text).join('').trim();
     messages.push({role:'assistant', content:text});   // 히스토리 유지
     const data = tryParse(text);
-    if(data){ if(!isSummary) session.push({you:userText, corrected:data.corrected, better:data.better, business:data.business, collocation:data.collocation, reason:data.reason}); addCoachTurn(data); }
+    if(data){
+      if(!isSummary) session.push({you:userText, corrected:data.corrected, better:data.better, business:data.business, collocation:data.collocation, reason:data.reason, tag:data.tag});
+      else lastSummary = {recurring:data.recurring||'', nextMission:data.nextMission||''};
+      addCoachTurn(data);
+    }
     else addRaw(text);
   }catch(err){ loading.remove(); addErr('네트워크 오류: '+err.message); messages.pop(); }
 }
